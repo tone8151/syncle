@@ -30,14 +30,20 @@ function getRecognitionCtor(): (new () => SR) | null {
 function pickJaVoice(): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined') return null;
   const voices = window.speechSynthesis.getVoices();
-  return voices.find((v) => v.lang.toLowerCase().startsWith('ja')) ?? null;
+  const jaVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('ja'));
+  console.log('[voices] Japanese voices:', jaVoices.map((v) => `${v.name} (${v.lang}, local:${v.localService})`));
+  const preferred = ['Kyoko', 'Google 日本語'];
+  for (const name of preferred) {
+    const match = jaVoices.find((v) => v.name.includes(name));
+    if (match) {
+      console.log('[voices] selected:', match.name);
+      return match;
+    }
+  }
+  const fallback = jaVoices[0] ?? null;
+  console.log('[voices] selected (fallback):', fallback?.name);
+  return fallback;
 }
-
-const MODE_COLOR: Record<VoiceMode, string> = {
-  off: '#4a4f5a',
-  ptt: '#c5d4ff',
-  always: '#ffb27a',
-};
 
 export default function Page() {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -57,6 +63,7 @@ export default function Page() {
   const speakingRef = useRef(false);
   const listeningRef = useRef(false);
   const sendRef = useRef<(text: string) => void>(() => {});
+  const startListeningRef = useRef<() => void>(() => {});
   const messagesRef = useRef<Message[]>([]);
 
   useEffect(() => { voiceModeRef.current = voiceMode; }, [voiceMode]);
@@ -78,20 +85,69 @@ export default function Page() {
     setSpeaking(false);
   }, []);
 
+  const ctorRef = useRef<(new () => SR) | null>(null);
+
   const stopListening = useCallback(() => {
     const rec = recognitionRef.current;
     if (!rec) return;
-    try { rec.stop(); } catch {}
+    recognitionRef.current = null;
+    try { rec.abort(); } catch {}
+    listeningRef.current = false;
+    setListening(false);
   }, []);
 
   const startListening = useCallback(() => {
-    const rec = recognitionRef.current;
-    if (!rec) return;
+    const Ctor = ctorRef.current;
+    if (!Ctor) return;
+    console.log('[startListening] guards:', { listening: listeningRef.current, speaking: speakingRef.current, streaming: streamingRef.current });
     if (listeningRef.current || speakingRef.current || streamingRef.current) return;
+    console.log('[startListening] creating new instance');
+    if (recognitionRef.current) {
+      try { recognitionRef.current.abort(); } catch {}
+      recognitionRef.current = null;
+    }
+    const rec = new Ctor();
+    rec.lang = 'ja-JP';
+    rec.continuous = voiceModeRef.current === 'always';
+    rec.interimResults = false;
+    rec.onresult = (e) => {
+      const ev = e as { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> };
+      let text = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const r = ev.results[i];
+        if (r.isFinal) text += r[0].transcript;
+      }
+      text = text.trim();
+      if (text) sendRef.current(text);
+    };
+    rec.onend = () => {
+      console.log('[SpeechRecognition] onend');
+      listeningRef.current = false;
+      setListening(false);
+      recognitionRef.current = null;
+      if (voiceModeRef.current === 'always' && !streamingRef.current && !speakingRef.current) {
+        setTimeout(() => {
+          if (voiceModeRef.current !== 'always' || listeningRef.current || streamingRef.current || speakingRef.current) return;
+          startListeningRef.current();
+        }, 800);
+      }
+    };
+    rec.onerror = (e) => {
+      const err = e as { error?: string };
+      console.warn('[SpeechRecognition error]', err.error);
+      if (err.error === 'no-speech' || err.error === 'aborted') return;
+      listeningRef.current = false;
+      setListening(false);
+      recognitionRef.current = null;
+    };
+    recognitionRef.current = rec;
     try {
       rec.start();
+      listeningRef.current = true;
       setListening(true);
-    } catch {}
+    } catch (err) {
+      console.warn('[SpeechRecognition] start failed', err);
+    }
   }, []);
 
   const speak = useCallback((text: string, onDone?: () => void) => {
@@ -100,9 +156,11 @@ export default function Page() {
     const utt = new SpeechSynthesisUtterance(trimmed);
     utt.lang = 'ja-JP';
     if (voiceRef.current) utt.voice = voiceRef.current;
-    utt.onstart = () => setSpeaking(true);
-    utt.onend = () => { setSpeaking(false); onDone?.(); };
-    utt.onerror = () => { setSpeaking(false); onDone?.(); };
+    utt.rate = 2.0;
+    console.log('[speak] voice:', utt.voice?.name, 'rate:', utt.rate);
+    utt.onstart = () => { console.log('[speak] onstart'); speakingRef.current = true; setSpeaking(true); };
+    utt.onend = () => { console.log('[speak] onend, has onDone:', !!onDone); speakingRef.current = false; setSpeaking(false); onDone?.(); };
+    utt.onerror = () => { console.log('[speak] onerror'); speakingRef.current = false; setSpeaking(false); onDone?.(); };
     utt.onboundary = () => setPulse((p) => p + 1);
     window.speechSynthesis.speak(utt);
   }, []);
@@ -117,23 +175,39 @@ export default function Page() {
     messagesRef.current = nextMessages;
     setMessages([...nextMessages, { role: 'assistant', content: '' }]);
     setInput('');
+    streamingRef.current = true;
     setStreaming(true);
 
     const voiceOn = voiceModeRef.current !== 'off';
     let buffer = '';
     let spokenUpTo = 0;
 
+    const afterAllSpoken = () => {
+      if (voiceModeRef.current === 'always') {
+        const waitForSpeechEnd = () => {
+          if (window.speechSynthesis.speaking) {
+            setTimeout(waitForSpeechEnd, 200);
+          } else {
+            startListening();
+          }
+        };
+        waitForSpeechEnd();
+      }
+    };
+
     const flushSentences = (final: boolean) => {
       if (!voiceOn) return;
       const pending = buffer.slice(spokenUpTo);
-      if (!pending) return;
       if (final) {
-        speak(pending, () => {
-          if (voiceModeRef.current === 'always') startListening();
-        });
-        spokenUpTo = buffer.length;
+        if (pending) {
+          speak(pending, afterAllSpoken);
+          spokenUpTo = buffer.length;
+        } else {
+          afterAllSpoken();
+        }
         return;
       }
+      if (!pending) return;
       const re = /[。！？!?\n]/g;
       let lastEnd = -1;
       let match: RegExpExecArray | null;
@@ -169,11 +243,11 @@ export default function Page() {
           }
           return copy;
         });
-        flushSentences(false);
       }
-      flushSentences(true);
-      if (voiceOn && spokenUpTo === 0 && voiceModeRef.current === 'always') {
-        startListening();
+      if (voiceOn && buffer.trim()) {
+        speak(buffer, afterAllSpoken);
+      } else if (voiceOn) {
+        afterAllSpoken();
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unknown error';
@@ -186,43 +260,18 @@ export default function Page() {
         return copy;
       });
     } finally {
+      streamingRef.current = false;
       setStreaming(false);
     }
   }, [cancelSpeak, stopListening, speak, startListening]);
 
   useEffect(() => { sendRef.current = sendMessage; }, [sendMessage]);
+  useEffect(() => { startListeningRef.current = startListening; }, [startListening]);
 
   useEffect(() => {
     const Ctor = getRecognitionCtor();
     if (!Ctor) { setVoiceSupported(false); return; }
-
-    const rec = new Ctor();
-    rec.lang = 'ja-JP';
-    rec.continuous = false;
-    rec.interimResults = false;
-
-    rec.onresult = (e) => {
-      const ev = e as { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> };
-      let text = '';
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        const r = ev.results[i];
-        if (r.isFinal) text += r[0].transcript;
-      }
-      text = text.trim();
-      if (text) sendRef.current(text);
-    };
-    rec.onend = () => {
-      setListening(false);
-      if (voiceModeRef.current === 'always' && !streamingRef.current && !speakingRef.current) {
-        setTimeout(() => {
-          if (voiceModeRef.current === 'always' && !listeningRef.current && !streamingRef.current && !speakingRef.current) {
-            try { recognitionRef.current?.start(); setListening(true); } catch {}
-          }
-        }, 150);
-      }
-    };
-    rec.onerror = () => { setListening(false); };
-    recognitionRef.current = rec;
+    ctorRef.current = Ctor;
 
     const loadVoices = () => { voiceRef.current = pickJaVoice(); };
     loadVoices();
@@ -230,7 +279,7 @@ export default function Page() {
 
     return () => {
       window.speechSynthesis.onvoiceschanged = null;
-      try { rec.abort(); } catch {}
+      if (recognitionRef.current) { try { recognitionRef.current.abort(); } catch {} }
       window.speechSynthesis.cancel();
     };
   }, []);
@@ -266,21 +315,37 @@ export default function Page() {
     : streaming ? 'thinking'
     : 'idle';
 
+  const MODE_LABEL: Record<VoiceMode, string> = {
+    off: 'テキスト',
+    ptt: '長押しで話す',
+    always: '音声対話',
+  };
+
+  const statusText =
+    speaking ? '話しています…'
+    : listening ? '聞いています…'
+    : streaming ? '考えています…'
+    : voiceMode === 'always' ? '話しかけてください'
+    : '';
+
   return (
     <main style={styles.root}>
       <div style={styles.topbar}>
         <button
-          aria-label="voice mode"
-          title={voiceMode}
-          style={{ ...styles.iconBtn, color: MODE_COLOR[voiceMode] }}
+          style={{
+            ...styles.modeBtn,
+            background: voiceMode !== 'off' ? 'rgba(201,100,66,0.12)' : 'rgba(255,255,255,0.06)',
+            color: voiceMode !== 'off' ? '#c96442' : '#8a8e98',
+            borderColor: voiceMode !== 'off' ? 'rgba(201,100,66,0.3)' : 'rgba(0,0,0,0.08)',
+          }}
           onClick={cycleMode}
           disabled={!voiceSupported}
         >
-          ●
+          {voiceMode !== 'off' ? '🎤 ' : ''}{MODE_LABEL[voiceMode]}
         </button>
         <button
           aria-label="reset"
-          title="reset"
+          title="リセット"
           style={styles.iconBtn}
           onClick={() => { cancelSpeak(); stopListening(); setMessages([]); }}
           disabled={streaming || messages.length === 0}
@@ -289,70 +354,91 @@ export default function Page() {
         </button>
       </div>
 
-      <div style={styles.orbSection}>
-        <div style={styles.orb}>
-          <PersonaOrb state={orbState} pulse={pulse} />
-        </div>
-      </div>
-
-      <div style={styles.thread} ref={scrollRef}>
-        {messages.map((m, i) => (
-          <div
-            key={i}
-            style={{
-              ...styles.row,
-              ...(m.role === 'user' ? styles.rowUser : styles.rowAssistant),
-            }}
-          >
-            <div
-              style={{
-                ...styles.msg,
-                ...(m.role === 'user' ? styles.msgUser : styles.msgAssistant),
-              }}
-            >
-              {m.content || (streaming && i === messages.length - 1 ? '…' : '')}
-            </div>
+      <div style={styles.mainArea}>
+        <div
+          style={styles.orbSection}
+          onClick={() => {
+            if (voiceMode === 'off' && voiceSupported) {
+              cancelSpeak();
+              voiceModeRef.current = 'always';
+              setVoiceMode('always');
+              startListening();
+            }
+          }}
+        >
+          <div style={styles.orb}>
+            <PersonaOrb state={orbState} pulse={pulse} />
           </div>
-        ))}
-      </div>
+          {statusText && (
+            <div style={styles.statusText}>{statusText}</div>
+          )}
+          {voiceMode === 'off' && messages.length === 0 && voiceSupported && (
+            <div style={styles.hintText}>タップして音声対話を開始</div>
+          )}
+        </div>
 
-      <div style={styles.composer}>
-        <textarea
-          style={styles.textarea}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={onKey}
-          rows={1}
-          disabled={streaming}
-        />
-        {voiceMode === 'ptt' ? (
-          <button
-            aria-label="push to talk"
-            style={{
-              ...styles.send,
-              background: listening ? '#d04747' : 'transparent',
-              color: listening ? '#fff' : '#9aa0ac',
-              borderColor: listening ? '#d04747' : '#262a33',
-            }}
-            onMouseDown={(e) => { e.preventDefault(); startListening(); }}
-            onMouseUp={stopListening}
-            onMouseLeave={() => { if (listening) stopListening(); }}
-            onTouchStart={(e) => { e.preventDefault(); startListening(); }}
-            onTouchEnd={(e) => { e.preventDefault(); stopListening(); }}
-            disabled={streaming || speaking}
-          >
-            ●
-          </button>
-        ) : (
-          <button
-            aria-label="send"
-            style={styles.send}
-            onClick={() => { const t = input.trim(); if (t) sendMessage(t); }}
-            disabled={streaming || !input.trim()}
-          >
-            →
-          </button>
-        )}
+        <div style={styles.rightPanel}>
+          <div style={styles.thread} ref={scrollRef}>
+            {messages.map((m, i) => (
+              <div
+                key={i}
+                style={{
+                  ...styles.row,
+                  ...(m.role === 'user' ? styles.rowUser : styles.rowAssistant),
+                }}
+              >
+                <div
+                  style={{
+                    ...styles.msg,
+                    ...(m.role === 'user' ? styles.msgUser : styles.msgAssistant),
+                  }}
+                >
+                  {m.content || (streaming && i === messages.length - 1 ? '…' : '')}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div style={styles.composer}>
+            <textarea
+              style={styles.textarea}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={onKey}
+              rows={1}
+              disabled={streaming}
+              placeholder="テキストで入力..."
+            />
+            {voiceMode === 'ptt' ? (
+              <button
+                aria-label="長押しで話す"
+                style={{
+                  ...styles.micBtn,
+                  background: listening ? '#c96442' : 'rgba(201,100,66,0.08)',
+                  color: listening ? '#fff' : '#c96442',
+                  borderColor: listening ? '#c96442' : 'rgba(201,100,66,0.25)',
+                }}
+                onMouseDown={(e) => { e.preventDefault(); startListening(); }}
+                onMouseUp={stopListening}
+                onMouseLeave={() => { if (listening) stopListening(); }}
+                onTouchStart={(e) => { e.preventDefault(); startListening(); }}
+                onTouchEnd={(e) => { e.preventDefault(); stopListening(); }}
+                disabled={streaming || speaking}
+              >
+                🎤
+              </button>
+            ) : (
+              <button
+                aria-label="send"
+                style={styles.send}
+                onClick={() => { const t = input.trim(); if (t) sendMessage(t); }}
+                disabled={streaming || !input.trim()}
+              >
+                →
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     </main>
   );
@@ -361,20 +447,34 @@ export default function Page() {
 const styles: Record<string, React.CSSProperties> = {
   root: {
     height: '100dvh',
-    display: 'grid',
-    gridTemplateRows: '1fr auto auto',
-    maxWidth: 760,
-    margin: '0 auto',
-    padding: '0 20px',
+    display: 'flex',
+    flexDirection: 'column',
     position: 'relative',
+  },
+  mainArea: {
+    flex: 1,
+    display: 'grid',
+    gridTemplateColumns: '1fr 1fr',
+    gap: 0,
+    minHeight: 0,
   },
   topbar: {
     position: 'absolute',
     top: 14,
     right: 18,
     display: 'flex',
-    gap: 4,
+    gap: 6,
     zIndex: 10,
+    alignItems: 'center',
+  },
+  modeBtn: {
+    padding: '4px 12px',
+    fontSize: 12,
+    borderRadius: 14,
+    border: '1px solid',
+    cursor: 'pointer',
+    transition: 'all 0.2s',
+    whiteSpace: 'nowrap' as const,
   },
   iconBtn: {
     width: 28,
@@ -383,30 +483,52 @@ const styles: Record<string, React.CSSProperties> = {
     placeItems: 'center',
     background: 'transparent',
     border: 'none',
-    color: '#3a3e48',
+    color: '#8a8e98',
     cursor: 'pointer',
-    fontSize: 12,
+    fontSize: 14,
     borderRadius: 6,
   },
   orbSection: {
-    display: 'grid',
-    placeItems: 'center',
-    width: '100%',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
     overflow: 'hidden',
+    cursor: 'pointer',
+    padding: 20,
   },
   orb: {
-    width: 'min(78vw, 520px)',
-    height: 'min(58vh, 520px)',
+    width: 'min(40vw, 480px)',
+    height: 'min(70vh, 480px)',
+  },
+  rightPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    minHeight: 0,
+    padding: '60px 24px 20px 0',
+  },
+  statusText: {
+    fontSize: 13,
+    color: '#c96442',
+    marginTop: -8,
+    letterSpacing: 0.5,
+    opacity: 0.8,
+  },
+  hintText: {
+    fontSize: 13,
+    color: '#aab0bc',
+    marginTop: 4,
+    letterSpacing: 0.3,
   },
   thread: {
-    maxHeight: 'min(22vh, 200px)',
+    flex: 1,
     overflowY: 'auto',
     padding: '8px 4px',
     display: 'flex',
     flexDirection: 'column',
-    gap: 6,
-    fontSize: 13,
-    lineHeight: 1.6,
+    gap: 8,
+    fontSize: 14,
+    lineHeight: 1.7,
     letterSpacing: 0.1,
   },
   row: {
@@ -432,9 +554,9 @@ const styles: Record<string, React.CSSProperties> = {
   textarea: {
     resize: 'none',
     background: 'transparent',
-    color: '#d8d8da',
+    color: '#1a1d25',
     border: 'none',
-    borderBottom: '1px solid #1d2027',
+    borderBottom: '1px solid #ddd',
     borderRadius: 0,
     padding: '8px 4px',
     outline: 'none',
@@ -454,5 +576,17 @@ const styles: Record<string, React.CSSProperties> = {
     borderRadius: 8,
     cursor: 'pointer',
     fontSize: 14,
+  },
+  micBtn: {
+    width: 40,
+    height: 40,
+    display: 'grid',
+    placeItems: 'center',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderRadius: 20,
+    cursor: 'pointer',
+    fontSize: 16,
+    transition: 'all 0.15s',
   },
 };
